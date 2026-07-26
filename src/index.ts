@@ -1,0 +1,406 @@
+import type {
+	AgentEndEvent,
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+	SessionShutdownEvent,
+} from "@earendil-works/pi-coding-agent";
+import { basename } from "node:path";
+
+import {
+	CONFIG_PATH,
+	DEFAULT_CONFIG,
+	EXTENSION_ID,
+	normalizeConfig,
+	readConfigFromDisk,
+	summarizeConfig,
+	writeConfigToDisk,
+} from "./config-store.ts";
+import { writeDebugLog } from "./debug-log.ts";
+import { sendDesktopNotification } from "./desktop-notify.ts";
+import type { NotifierLike } from "./desktop-notify.ts";
+import {
+	registerGotgenesPermissionEvents,
+	type PermissionRequest,
+} from "./gotgenes-permission-adapter.ts";
+import { registerGuardrailsPermissionEvents } from "./guardrails-permission-adapter.ts";
+import {
+	PermissionForwardingWatcher,
+	type PermissionForwardingWatcherConfig,
+	type PermissionForwardingWatcherOptions,
+} from "./permission-forwarding-watcher.ts";
+import type { NotificationType, NotifyLevel, NotifyConfig } from "./types.ts";
+import { createWebhookService, type WebhookService } from "./webhook.ts";
+
+const PERMISSION_SYSTEM_EVENT_CHANNEL = "pi-permission-system:permission-request";
+const QUESTION_NOTIFICATION_DELAY_MS = 100;
+
+const NOTIFICATIONS: Record<NotificationType, { title: string; message: string }> = {
+	idle: { title: "Task complete", message: "Task complete" },
+	permission: { title: "Permission required", message: "Permission required" },
+	question: { title: "Input needed", message: "Input needed" },
+	error: { title: "Task failed", message: "Task failed" },
+};
+
+type AgentOutcome = { type: "idle" } | { type: "error" } | { type: "aborted" };
+type BellWriter = (value: string) => void;
+type ForwardingWatcher = Pick<PermissionForwardingWatcher, "startWatching" | "stop">;
+
+export interface NotifyDependencies {
+	readConfigFromDisk?: typeof readConfigFromDisk;
+	writeConfigToDisk?: typeof writeConfigToDisk;
+	writeBell?: BellWriter;
+	writeDebugLog?: typeof writeDebugLog;
+	sendDesktopNotification?: typeof sendDesktopNotification;
+	desktopNotifier?: NotifierLike;
+	createWebhookService?: typeof createWebhookService;
+	createPermissionForwardingWatcher?: (options: PermissionForwardingWatcherOptions) => ForwardingWatcher;
+}
+
+function toRecord(value: unknown): Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value)
+		? value as Record<string, unknown>
+		: {};
+}
+
+function normalizedString(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function readAgentOutcome(event: AgentEndEvent): AgentOutcome {
+	const messages = toRecord(event).messages;
+	if (!Array.isArray(messages)) return { type: "idle" };
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		const message = toRecord(messages[index]);
+		if (message.role !== "assistant") continue;
+		if (message.stopReason === "aborted") return { type: "aborted" };
+		const reason = normalizedString(message.errorMessage);
+		if (message.stopReason === "error" || reason) return { type: "error" };
+		return { type: "idle" };
+	}
+	return { type: "idle" };
+}
+
+function getSessionId(ctx: ExtensionContext): string | null {
+	try {
+		const value = ctx.sessionManager.getSessionId();
+		return typeof value === "string" && value.trim() ? value.trim() : null;
+	} catch {
+		return null;
+	}
+}
+
+function isTui(ctx: ExtensionContext): boolean {
+	return ctx.mode === "tui";
+}
+
+export default function notifyExtension(
+	pi: ExtensionAPI,
+	dependencies: NotifyDependencies = {},
+): void {
+	const readConfig = dependencies.readConfigFromDisk ?? readConfigFromDisk;
+	const saveConfig = dependencies.writeConfigToDisk ?? writeConfigToDisk;
+	const writeBell = dependencies.writeBell ?? ((value: string) => process.stdout.write(value));
+	const appendDebugLog = dependencies.writeDebugLog ?? writeDebugLog;
+	const sendDesktop = dependencies.sendDesktopNotification ?? sendDesktopNotification;
+	const makeWebhook = dependencies.createWebhookService ?? createWebhookService;
+	const makeWatcher = dependencies.createPermissionForwardingWatcher
+		?? ((options: PermissionForwardingWatcherOptions) => new PermissionForwardingWatcher(options));
+
+	let config = readConfig();
+	let activeContext: ExtensionContext | null = null;
+	let finalOutcome: AgentOutcome = { type: "idle" };
+	let webhook: WebhookService | null = null;
+	let watcher: ForwardingWatcher | null = null;
+	let shuttingDown = false;
+	let warnedDesktopFailure = false;
+	const questionToolCalls = new Set<string>();
+	const pendingQuestionNotifications = new Map<string, NodeJS.Timeout>();
+	const permissionIdentitiesByKey = new Map<string, Set<string>>();
+	const permissionIdentityToKey = new Map<string, string>();
+
+	const debug = (event: string, details: Record<string, unknown> = {}): void => {
+		if (config.debug) appendDebugLog(event, details);
+	};
+
+	const webhookConfig = () => ({
+		enabled: config.webhook.enabled,
+		discordWebhookUrl: config.webhook.discordUrl,
+		genericWebhookUrl: config.webhook.genericUrl,
+		discordUsername: config.webhook.username,
+		allowLanWebhook: config.webhook.allowLanWebhook,
+	});
+
+	const getWebhook = (): WebhookService => {
+		if (!webhook) webhook = makeWebhook(webhookConfig());
+		return webhook;
+	};
+
+	const refreshServices = (): void => {
+		webhook?.applyWebhookConfig(webhookConfig());
+	};
+
+	const notifyUser = (ctx: ExtensionContext, message: string, level: NotifyLevel = "info"): void => {
+		if (ctx.hasUI) ctx.ui.notify(message, level);
+	};
+
+	const reportDesktopFailure = (ctx: ExtensionContext, error?: string): void => {
+		if (warnedDesktopFailure) return;
+		warnedDesktopFailure = true;
+		const detail = error?.replace(/\s+/g, " ").trim();
+		notifyUser(
+			ctx,
+			detail ? `Desktop notification failed: ${detail.slice(0, 160)}` : "Desktop notification failed.",
+			"warning",
+		);
+	};
+
+	const dispatchNotification = (
+		type: NotificationType,
+		ctx: ExtensionContext,
+		options: { message?: string; bypassMaster?: boolean } = {},
+	): void => {
+		if (shuttingDown || (!options.bypassMaster && !config.enabled)) {
+			debug("notification_skipped", { type, shuttingDown, enabled: config.enabled });
+			return;
+		}
+		const template = NOTIFICATIONS[type];
+		const message = options.message?.trim() || template.message;
+		debug("notification_dispatch", {
+			type,
+			desktop: config.desktop.enabled,
+			bell: config.bell.enabled && isTui(ctx),
+			webhook: config.webhook.enabled,
+		});
+
+		if (config.bell.enabled && isTui(ctx)) {
+			try {
+				writeBell("\x07");
+				debug("bell_sent", { type });
+			} catch (error) {
+				debug("bell_failed", { type, error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+		if (config.desktop.enabled) {
+			try {
+				void sendDesktop({ type, message, sound: config.desktop.sound }, dependencies.desktopNotifier)
+					.then((result) => {
+						debug(result.success ? "desktop_sent" : "desktop_failed", {
+							type,
+							platform: result.platform,
+							error: result.error,
+						});
+						if (!result.success) reportDesktopFailure(ctx, result.error);
+					})
+					.catch((error: unknown) => {
+						const detail = error instanceof Error ? error.message : String(error);
+						debug("desktop_failed", { type, error: detail });
+						reportDesktopFailure(ctx, detail);
+					});
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				debug("desktop_failed", { type, error: detail });
+				reportDesktopFailure(ctx, detail);
+			}
+		}
+		if (config.webhook.enabled) {
+			try {
+				const result = getWebhook().dispatch({
+					type,
+					title: template.title,
+					message,
+					projectName: basename(ctx.cwd) || "project",
+					mention: type === "permission" && config.webhook.mentionOnPermission,
+				});
+				debug("webhook_queued", { type, queued: result.queued, skipped: result.skipped });
+			} catch (error) {
+				debug("webhook_failed", { type, error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+	};
+
+	const clearPendingQuestionNotifications = (): void => {
+		for (const timeout of pendingQuestionNotifications.values()) clearTimeout(timeout);
+		pendingQuestionNotifications.clear();
+	};
+
+	const permissionIdentity = (request: PermissionRequest): string =>
+		`${request.source}:${request.requestId}`;
+	const permissionKey = (request: PermissionRequest): string =>
+		request.toolCallId ? `tool:${request.toolCallId}` : permissionIdentity(request);
+
+	const onPermissionRequest = (request: PermissionRequest): void => {
+		if (!activeContext || !config.enabled) return;
+		const identity = permissionIdentity(request);
+		const key = permissionKey(request);
+		permissionIdentityToKey.set(identity, key);
+		const identities = permissionIdentitiesByKey.get(key) ?? new Set<string>();
+		const isNewRequest = identities.size === 0;
+		identities.add(identity);
+		permissionIdentitiesByKey.set(key, identities);
+		if (isNewRequest) dispatchNotification("permission", activeContext);
+	};
+
+	const onPermissionResolve = (request: PermissionRequest): void => {
+		const identity = permissionIdentity(request);
+		const key = permissionIdentityToKey.get(identity) ?? permissionKey(request);
+		permissionIdentityToKey.delete(identity);
+		const identities = permissionIdentitiesByKey.get(key);
+		identities?.delete(identity);
+		if (!identities || identities.size === 0) permissionIdentitiesByKey.delete(key);
+	};
+
+	const permissionAdapter = { onRequest: onPermissionRequest, onResolve: onPermissionResolve };
+	registerGotgenesPermissionEvents(pi, permissionAdapter);
+	registerGuardrailsPermissionEvents(pi, permissionAdapter);
+
+	pi.events.on(PERMISSION_SYSTEM_EVENT_CHANNEL, (payload: unknown) => {
+		const event = toRecord(payload);
+		const requestId = normalizedString(event.requestId);
+		const state = normalizedString(event.state);
+		if (!requestId || (state !== "waiting" && state !== "approved" && state !== "denied")) return;
+		const request: PermissionRequest = {
+			source: "pi-permission-system",
+			requestId,
+			toolCallId: normalizedString(event.toolCallId),
+		};
+		if (state === "waiting") onPermissionRequest(request);
+		else onPermissionResolve(request);
+	});
+
+	const syncWatcher = (): void => {
+		if (!activeContext) {
+			watcher?.stop();
+			return;
+		}
+		if (!watcher) {
+			watcher = makeWatcher({
+				onRequest: (event) => onPermissionRequest({
+					source: "forwarded",
+					requestId: event.requestId,
+				}),
+				onResolve: (event) => onPermissionResolve({ source: "forwarded", requestId: event.requestId }),
+			});
+		}
+		const watcherConfig: PermissionForwardingWatcherConfig = {
+			enabled: config.enabled,
+			targetSessionId: getSessionId(activeContext),
+		};
+		watcher.startWatching(watcherConfig);
+	};
+
+	const runCommand = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+		const [command = "status", typeValue] = args.trim().split(/\s+/, 2);
+		if (command === "status" || command === "") {
+			notifyUser(ctx, summarizeConfig(config));
+			return;
+		}
+		if (command === "reload") {
+			config = readConfig(ctx.isProjectTrusted() ? ctx.cwd : undefined);
+			debug("config_reloaded", { projectConfig: ctx.isProjectTrusted() });
+			refreshServices();
+			syncWatcher();
+			notifyUser(ctx, `Reloaded notification config from ${CONFIG_PATH}.`);
+			return;
+		}
+		if (command === "on" || command === "off") {
+			config = normalizeConfig({ ...config, enabled: command === "on" });
+			saveConfig(config);
+			refreshServices();
+			syncWatcher();
+			notifyUser(ctx, `Notifications ${config.enabled ? "enabled" : "disabled"}.`);
+			return;
+		}
+		if (command === "test") {
+			const type = (typeValue || "idle") as NotificationType;
+			if (!(type in NOTIFICATIONS)) {
+				notifyUser(ctx, "Usage: /notify test [idle|permission|question|error]", "warning");
+				return;
+			}
+			dispatchNotification(type, ctx, { message: `Test ${type} notification.`, bypassMaster: true });
+			return;
+		}
+		notifyUser(ctx, "Usage: /notify [status|reload|on|off|test <type>]", "warning");
+	};
+
+	pi.registerCommand("notify", {
+		description: "Configure desktop, terminal bell, and webhook notifications",
+		handler: runCommand,
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		shuttingDown = false;
+		warnedDesktopFailure = false;
+		activeContext = ctx;
+		config = readConfig(ctx.isProjectTrusted() ? ctx.cwd : undefined);
+		debug("session_start", { mode: ctx.mode, project: basename(ctx.cwd) || "project" });
+		finalOutcome = { type: "idle" };
+		questionToolCalls.clear();
+		clearPendingQuestionNotifications();
+		permissionIdentitiesByKey.clear();
+		permissionIdentityToKey.clear();
+		refreshServices();
+		syncWatcher();
+	});
+
+	pi.on("session_shutdown", async (_event: SessionShutdownEvent, ctx) => {
+		debug("session_shutdown");
+		shuttingDown = true;
+		activeContext = null;
+		watcher?.stop();
+		questionToolCalls.clear();
+		clearPendingQuestionNotifications();
+		permissionIdentitiesByKey.clear();
+		permissionIdentityToKey.clear();
+		try { await webhook?.flush(ctx.signal); } catch { /* Shutdown continues. */ }
+	});
+
+	pi.on("agent_start", () => {
+		finalOutcome = { type: "idle" };
+		questionToolCalls.clear();
+		clearPendingQuestionNotifications();
+	});
+
+	pi.on("agent_end", (event: AgentEndEvent, ctx) => {
+		activeContext = ctx;
+		finalOutcome = readAgentOutcome(event);
+		debug("agent_end", { outcome: finalOutcome.type });
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		activeContext = ctx;
+		if (finalOutcome.type === "aborted") return;
+		if (finalOutcome.type === "error") {
+			dispatchNotification("error", ctx);
+			return;
+		}
+		dispatchNotification("idle", ctx);
+	});
+
+	pi.on("tool_execution_start", (event, ctx) => {
+		activeContext = ctx;
+		const toolName = event.toolName.toLowerCase();
+		if (!toolName.includes("question") || questionToolCalls.has(event.toolCallId)) return;
+		questionToolCalls.add(event.toolCallId);
+		const timeout = setTimeout(() => {
+			pendingQuestionNotifications.delete(event.toolCallId);
+			dispatchNotification("question", ctx);
+		}, QUESTION_NOTIFICATION_DELAY_MS);
+		pendingQuestionNotifications.set(event.toolCallId, timeout);
+	});
+
+	pi.on("tool_result", (event, ctx) => {
+		activeContext = ctx;
+		if (event.isError || questionToolCalls.has(event.toolCallId)) return;
+		if (!event.toolName.toLowerCase().includes("question")) return;
+		questionToolCalls.add(event.toolCallId);
+		dispatchNotification("question", ctx);
+	});
+
+	pi.on("tool_execution_end", (event) => {
+		const timeout = pendingQuestionNotifications.get(event.toolCallId);
+		if (!timeout) return;
+		clearTimeout(timeout);
+		pendingQuestionNotifications.delete(event.toolCallId);
+	});
+}

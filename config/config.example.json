@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "enabled": true,
+  "debug": false,
+  "desktop": {
+    "enabled": true,
+    "sound": true
+  },
+  "bell": {
+    "enabled": false
+  },
+  "webhook": {
+    "enabled": false,
+    "discordUrl": "",
+    "genericUrl": "",
+    "mentionOnPermission": false,
+    "username": "PI",
+    "allowLanWebhook": false
+  }
+}

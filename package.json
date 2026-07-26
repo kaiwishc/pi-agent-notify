@@ -1,0 +1,71 @@
+{
+  "name": "pi-agent-notify",
+  "version": "0.1.0",
+  "description": "Cross-platform desktop, terminal bell, and webhook notifications for Pi coding agent.",
+  "type": "module",
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "config/config.example.json",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit",
+    "lint": "npm run build",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "check": "npm run build && npm run test"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "pi-coding-agent",
+    "desktop-notification",
+    "terminal-bell",
+    "webhook",
+    "notifications",
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "author": "kaiwishc",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kaiwishc/pi-agent-notify.git"
+  },
+  "homepage": "https://github.com/kaiwishc/pi-agent-notify#readme",
+  "bugs": {
+    "url": "https://github.com/kaiwishc/pi-agent-notify/issues"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "^0.82.0"
+  },
+  "dependencies": {
+    "node-notifier": "^10.0.1",
+    "undici": "^8.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.1.0",
+    "@earendil-works/pi-coding-agent": "^0.82.1",
+    "typescript": "5.7.3"
+  }
+}

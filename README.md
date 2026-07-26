@@ -1,1 +1,169 @@
-# pi-notify
+# pi-agent-notify
+
+> Receive Pi notifications through the desktop, terminal BEL, or webhooks.
+
+**English** | [简体中文](README.zh-CN.md)
+
+The extension notifies you when Pi needs your attention through:
+
+- **Desktop notifications**: the primary channel, enabled by default; supports macOS, Windows, and Linux through `node-notifier`.
+- **Terminal BEL**: disabled by default; when enabled, writes the standard `\x07` character to the TUI and lets the terminal decide whether to play an audible bell.
+- **Webhooks**: optional Discord and generic HTTP webhook delivery.
+
+Notifications cover these events:
+
+- The conversation has fully settled (`agent_settled`)
+- A question tool or recognized input prompt requests user input
+- A permission request from `pi-permission-system`, `@gotgenes/pi-permission-system`, or `@aliou/pi-guardrails` is waiting for approval, including subagent requests forwarded by `@gotgenes/pi-permission-system`
+- The agent finishes with an error
+
+## Installation
+
+```bash
+pi install https://github.com/kaiwishc/pi-agent-notify
+```
+
+You can also clone the repository into a Pi auto-discovery directory and install its runtime dependencies:
+
+```bash
+git clone https://github.com/kaiwishc/pi-agent-notify \
+  ~/.pi/agent/extensions/pi-agent-notify
+cd ~/.pi/agent/extensions/pi-agent-notify
+npm install --omit=dev
+```
+
+For a project installation, use `.pi/extensions/pi-agent-notify` instead. Project-level configuration is read only when the project is trusted.
+
+## Default behavior
+
+Desktop notifications are enabled by default. Terminal BEL and webhooks are disabled until explicitly enabled.
+
+BEL is emitted only when `ctx.mode === "tui"`, so RPC, JSON, and print output remain clean. Desktop notifications and webhooks continue to work in those modes. If the terminal stays silent, check its audible bell setting.
+
+## Configuration
+
+Global configuration path:
+
+```text
+$PI_CODING_AGENT_DIR/extensions/pi-agent-notify/config.json
+```
+
+When `PI_CODING_AGENT_DIR` is not set, the default is:
+
+```text
+~/.pi/agent/extensions/pi-agent-notify/config.json
+```
+
+A trusted project can provide a read-only override at:
+
+```text
+<project>/.pi/extensions/pi-agent-notify/config.json
+```
+
+Default configuration:
+
+```json
+{
+  "version": 2,
+  "enabled": true,
+  "debug": false,
+  "desktop": {
+    "enabled": true,
+    "sound": true
+  },
+  "bell": {
+    "enabled": false
+  },
+  "webhook": {
+    "enabled": false,
+    "discordUrl": "",
+    "genericUrl": "",
+    "mentionOnPermission": false,
+    "username": "PI",
+    "allowLanWebhook": false
+  }
+}
+```
+
+Debug logging is disabled by default. Set `"debug": true` and run `/notify reload` to write JSON Lines logs to:
+
+```text
+$PI_CODING_AGENT_DIR/extensions/pi-agent-notify/debug.log
+```
+
+### Webhook environment variables
+
+Secrets such as webhook URLs should be supplied through environment variables:
+
+| Environment variable | Purpose |
+|---|---|
+| `PI_AGENT_NOTIFY_WEBHOOK_ENABLED` / `WEBHOOK_ENABLED` | Enable or disable webhooks |
+| `PI_AGENT_NOTIFY_DISCORD_WEBHOOK_URL` | Discord webhook URL |
+| `PI_AGENT_NOTIFY_WEBHOOK_URL` | Generic webhook URL |
+| `DISCORD_WEBHOOK_URL` | Compatible Discord URL alias |
+| `WEBHOOK_URL` | Compatible generic URL alias |
+
+By default, webhooks accept public HTTP(S) destinations only. The extension blocks localhost, private or reserved addresses, and DNS rebinding, then pins validated DNS addresses for outbound requests. Set `allowLanWebhook: true` only when LAN destinations are explicitly required.
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `/notify`, `/notify status` | Show the current status |
+| `/notify on` | Enable the master switch and save it |
+| `/notify off` | Disable the master switch and save it |
+| `/notify reload` | Reload configuration from disk |
+| `/notify test [idle\|permission\|question\|error]` | Test all currently enabled channels |
+
+
+## Development
+
+Node.js 24 or newer is required.
+
+```bash
+npm install
+npm run check
+npm pack --dry-run
+```
+
+### Architecture
+
+```text
+index.ts
+src/
+├── index.ts                          # Event coordination, deduplication, channels, commands
+├── config-store.ts                   # Version 2 global/project/env configuration
+├── desktop-notify.ts                 # node-notifier desktop delivery
+├── webhook.ts                        # Discord/generic webhooks, queue, SSRF protection
+├── permission-forwarding-watcher.ts  # Current-session forwarded permissions
+├── gotgenes-permission-adapter.ts
+├── guardrails-permission-adapter.ts
+├── agent-dir.ts
+└── types.ts
+```
+
+A failure in one notification channel does not block another channel or interrupt the Pi conversation. The webhook queue is flushed during `session_shutdown`.
+
+## Troubleshooting
+
+### Desktop notifications do not appear
+
+1. Confirm that both `enabled` and `desktop.enabled` are `true`.
+2. Check whether the operating system permits notifications from the terminal or `node-notifier`.
+3. Linux desktop environments require an available notification service.
+
+### Terminal BEL is silent
+
+1. BEL is emitted only in Pi TUI mode.
+2. Confirm that `bell.enabled` is `true`.
+3. Enable audible bell in the terminal settings. Some terminals display BEL as a visual alert instead.
+
+### Webhooks are not delivered
+
+1. Confirm that `webhook.enabled` is `true` and at least one valid URL is configured.
+2. LAN URLs require `allowLanWebhook: true`.
+3. Discord URLs must use the standard `/api/webhooks/` endpoint format.
+
+## License
+
+MIT
