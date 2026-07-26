@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-07-26
+
+### Added
+
+- Terminal-native notifications via OSC protocols for iTerm2, Kitty, Ghostty, WezTerm, Otty, and tmux passthrough.
+- Optional focus-aware delivery that sends notifications only when the terminal is unfocused.
+- Otty integration detection to avoid duplicate lifecycle notifications, plus a macOS sound fallback.
+
+### Changed
+
+- Terminal notifications are now enabled by default; desktop notifications are disabled by default.
+- Replaced the legacy `bell` channel with `terminal` and migrated existing bell settings to the version 4 configuration format.
+
+### Fixed
+
+- Prevented a duplicate idle notification after a completed question tool call.
+
 ## [0.1.0] - 2026-07-26
 
 ### Added

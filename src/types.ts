@@ -19,10 +19,11 @@ export interface WebhookSettingsConfig {
 }
 
 export interface NotifyConfig {
-	version: 2;
+	version: 4;
 	enabled: boolean;
 	debug: boolean;
+	onlyWhenTerminalUnfocused: boolean;
+	terminal: ChannelConfig;
 	desktop: DesktopSettingsConfig;
-	bell: ChannelConfig;
 	webhook: WebhookSettingsConfig;
 }

@@ -321,7 +321,7 @@ export class WebhookService {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify(item.target.provider === "discord"
-					? discordPayload(item.event, this.config.discordUsername ?? "Pi Notify")
+					? discordPayload(item.event, this.config.discordUsername ?? "Pi")
 					: genericPayload(item.event)),
 				signal: controller.signal,
 			};

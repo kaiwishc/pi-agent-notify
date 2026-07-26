@@ -1,20 +1,21 @@
 {
-  "version": 2,
+  "version": 4,
   "enabled": true,
   "debug": false,
-  "desktop": {
-    "enabled": true,
-    "sound": true
+  "onlyWhenTerminalUnfocused": false,
+  "terminal": {
+    "enabled": true
   },
-  "bell": {
-    "enabled": false
+  "desktop": {
+    "enabled": false,
+    "sound": true
   },
   "webhook": {
     "enabled": false,
     "discordUrl": "",
     "genericUrl": "",
     "mentionOnPermission": false,
-    "username": "PI",
+    "username": "Pi",
     "allowLanWebhook": false
   }
 }

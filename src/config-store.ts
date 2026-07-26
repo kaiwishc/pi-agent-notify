@@ -13,17 +13,18 @@ export function resolveProjectConfigPath(projectRoot: string): string {
 }
 
 export const DEFAULT_CONFIG: NotifyConfig = {
-	version: 2,
+	version: 4,
 	enabled: true,
 	debug: false,
-	desktop: { enabled: true, sound: true },
-	bell: { enabled: false },
+	onlyWhenTerminalUnfocused: false,
+	terminal: { enabled: true },
+	desktop: { enabled: false, sound: true },
 	webhook: {
 		enabled: false,
 		discordUrl: "",
 		genericUrl: "",
 		mentionOnPermission: false,
-		username: "Pi Notify",
+		username: "Pi",
 		allowLanWebhook: false,
 	},
 };
@@ -77,8 +78,9 @@ function isDiscordWebhookUrl(value: string): boolean {
 
 export function normalizeConfig(raw: unknown): NotifyConfig {
 	const record = toRecord(raw);
+	const terminal = toRecord(record.terminal);
 	const desktop = toRecord(record.desktop);
-	const bell = toRecord(record.bell);
+	const legacyBell = toRecord(record.bell);
 	const webhook = toRecord(record.webhook);
 
 	const discordUrl = stringOrEmpty(webhook.discordUrl);
@@ -88,15 +90,22 @@ export function normalizeConfig(raw: unknown): NotifyConfig {
 	const requestedWebhook = booleanOrDefault(webhook.enabled, DEFAULT_CONFIG.webhook.enabled);
 
 	return {
-		version: 2,
+		version: 4,
 		enabled: booleanOrDefault(record.enabled, DEFAULT_CONFIG.enabled),
 		debug: booleanOrDefault(record.debug, DEFAULT_CONFIG.debug),
+		onlyWhenTerminalUnfocused: booleanOrDefault(
+			record.onlyWhenTerminalUnfocused,
+			DEFAULT_CONFIG.onlyWhenTerminalUnfocused,
+		),
+		terminal: {
+			enabled: booleanOrDefault(
+				terminal.enabled,
+				booleanOrDefault(legacyBell.enabled, DEFAULT_CONFIG.terminal.enabled),
+			),
+		},
 		desktop: {
 			enabled: booleanOrDefault(desktop.enabled, DEFAULT_CONFIG.desktop.enabled),
 			sound: booleanOrDefault(desktop.sound, DEFAULT_CONFIG.desktop.sound),
-		},
-		bell: {
-			enabled: booleanOrDefault(bell.enabled, DEFAULT_CONFIG.bell.enabled),
 		},
 		webhook: {
 			enabled: requestedWebhook && Boolean(validDiscordUrl || validGenericUrl),
@@ -217,9 +226,10 @@ export function summarizeConfig(config: NotifyConfig): string {
 	return [
 		`enabled=${config.enabled}`,
 		`debug=${config.debug}`,
+		`onlyWhenTerminalUnfocused=${config.onlyWhenTerminalUnfocused}`,
+		`terminal=${config.terminal.enabled}`,
 		`desktop=${config.desktop.enabled}`,
 		`desktopSound=${config.desktop.sound}`,
-		`bell=${config.bell.enabled}`,
 		`webhook=${config.webhook.enabled}`,
 		`config=${CONFIG_PATH}`,
 	].join("\n");

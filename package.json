@@ -1,7 +1,7 @@
 {
   "name": "pi-agent-notify",
-  "version": "0.1.0",
-  "description": "Cross-platform desktop, terminal bell, and webhook notifications for Pi coding agent.",
+  "version": "0.2.0",
+  "description": "Cross-platform terminal-native, desktop, and webhook notifications for Pi coding agent.",
   "type": "module",
   "main": "./index.ts",
   "exports": {
@@ -28,7 +28,7 @@
     "pi-extension",
     "pi-coding-agent",
     "desktop-notification",
-    "terminal-bell",
+    "terminal-notifications",
     "webhook",
     "notifications",
     "windows",

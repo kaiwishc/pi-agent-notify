@@ -12,27 +12,30 @@ const debugLog = await import("../src/debug-log.ts");
 const { CONFIG_PATH, DEFAULT_CONFIG, normalizeConfig, readConfigFromDisk, resolveProjectConfigPath } = configStore;
 const { DEBUG_LOG_PATH, writeDebugLog } = debugLog;
 
-test("version 2 defaults enable desktop and disable bell", () => {
+test("version 4 defaults enable terminal and disable desktop notifications", () => {
 	assert.deepEqual(DEFAULT_CONFIG, {
-		version: 2,
+		version: 4,
 		enabled: true,
 		debug: false,
-		desktop: { enabled: true, sound: true },
-		bell: { enabled: false },
+		onlyWhenTerminalUnfocused: false,
+		terminal: { enabled: true },
+		desktop: { enabled: false, sound: true },
 		webhook: {
 			enabled: false,
 			discordUrl: "",
 			genericUrl: "",
 			mentionOnPermission: false,
-			username: "Pi Notify",
+			username: "Pi",
 			allowLanWebhook: false,
 		},
 	});
 });
 
-test("debug logging and desktop sound accept defaults and boolean-like values", () => {
+test("channel settings accept defaults and boolean-like values", () => {
 	assert.equal(normalizeConfig({}).debug, false);
-	assert.equal(normalizeConfig({}).desktop.sound, true);
+	assert.equal(normalizeConfig({}).onlyWhenTerminalUnfocused, false);
+	assert.equal(normalizeConfig({ onlyWhenTerminalUnfocused: "off" }).onlyWhenTerminalUnfocused, false);
+	assert.equal(normalizeConfig({ terminal: { enabled: "on" } }).terminal.enabled, true);
 	assert.equal(normalizeConfig({ desktop: { sound: "off" } }).desktop.sound, false);
 	assert.equal(normalizeConfig({ debug: "on" }).debug, true);
 });
@@ -44,6 +47,18 @@ test("debug logger writes JSON Lines in the extension config directory", () => {
 	assert.equal(entry.event, "test_event");
 	assert.equal(entry.type, "idle");
 	assert.equal(typeof entry.timestamp, "string");
+});
+
+test("version 2 bell settings migrate to the terminal channel", () => {
+	const config = normalizeConfig({
+		version: 2,
+		bell: { enabled: true },
+		desktop: { enabled: false, sound: false, ottyTaskCompleteSound: true },
+	});
+	assert.deepEqual(config.terminal, { enabled: true });
+	assert.deepEqual(config.desktop, { enabled: false, sound: false });
+	assert.equal("bell" in config, false);
+	assert.equal("ottyTaskCompleteSound" in config.desktop, false);
 });
 
 test("legacy voice fields are ignored", () => {
@@ -69,19 +84,19 @@ test("missing global config is created and project config overrides channels", (
 	const project = mkdtempSync(join(tmpdir(), "pi-agent-notify-project-"));
 	const projectPath = resolveProjectConfigPath(project);
 	mkdirSync(dirname(projectPath), { recursive: true });
-	writeFileSync(projectPath, JSON.stringify({ bell: { enabled: false } }), "utf-8");
+	writeFileSync(projectPath, JSON.stringify({ terminal: { enabled: true } }), "utf-8");
 
 	const config = readConfigFromDisk(project);
 	assert.equal(existsSync(CONFIG_PATH), true);
-	assert.equal(config.desktop.enabled, true);
-	assert.equal(config.bell.enabled, false);
+	assert.equal(config.desktop.enabled, false);
+	assert.equal(config.terminal.enabled, true);
 });
 
-test("old global config self-heals to version 2 without deprecated fields", () => {
+test("old global config self-heals to version 4 without deprecated fields", () => {
 	writeFileSync(CONFIG_PATH, JSON.stringify({ enabled: false, enableTts: true, voice: "Zira" }), "utf-8");
 	readConfigFromDisk();
 	const saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8")) as Record<string, unknown>;
-	assert.equal(saved.version, 2);
+	assert.equal(saved.version, 4);
 	assert.equal(saved.enabled, false);
 	assert.equal("enableTts" in saved, false);
 	assert.equal("voice" in saved, false);

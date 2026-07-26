@@ -18,7 +18,10 @@ import {
 } from "./config-store.ts";
 import { writeDebugLog } from "./debug-log.ts";
 import { sendDesktopNotification } from "./desktop-notify.ts";
+import { isOttyIntegrationActive } from "./otty-integration.ts";
+import { playOttyNotificationSound } from "./otty-sound.ts";
 import type { NotifierLike } from "./desktop-notify.ts";
+import { sendTerminalNotification } from "./terminal-notify.ts";
 import {
 	registerGotgenesPermissionEvents,
 	type PermissionRequest,
@@ -29,6 +32,7 @@ import {
 	type PermissionForwardingWatcherConfig,
 	type PermissionForwardingWatcherOptions,
 } from "./permission-forwarding-watcher.ts";
+import { TerminalFocusTracker } from "./terminal-focus.ts";
 import type { NotificationType, NotifyLevel, NotifyConfig } from "./types.ts";
 import { createWebhookService, type WebhookService } from "./webhook.ts";
 
@@ -43,18 +47,22 @@ const NOTIFICATIONS: Record<NotificationType, { title: string; message: string }
 };
 
 type AgentOutcome = { type: "idle" } | { type: "error" } | { type: "aborted" };
-type BellWriter = (value: string) => void;
+type TerminalWriter = (value: string) => void;
 type ForwardingWatcher = Pick<PermissionForwardingWatcher, "startWatching" | "stop">;
 
 export interface NotifyDependencies {
 	readConfigFromDisk?: typeof readConfigFromDisk;
 	writeConfigToDisk?: typeof writeConfigToDisk;
-	writeBell?: BellWriter;
+	writeTerminal?: TerminalWriter;
 	writeDebugLog?: typeof writeDebugLog;
+	sendTerminalNotification?: typeof sendTerminalNotification;
 	sendDesktopNotification?: typeof sendDesktopNotification;
 	desktopNotifier?: NotifierLike;
+	isOttyIntegrationActive?: typeof isOttyIntegrationActive;
+	playOttyNotificationSound?: typeof playOttyNotificationSound;
 	createWebhookService?: typeof createWebhookService;
 	createPermissionForwardingWatcher?: (options: PermissionForwardingWatcherOptions) => ForwardingWatcher;
+	createTerminalFocusTracker?: () => Pick<TerminalFocusTracker, "start" | "stop" | "isFocused">;
 }
 
 function toRecord(value: unknown): Record<string, unknown> {
@@ -100,12 +108,16 @@ export default function notifyExtension(
 ): void {
 	const readConfig = dependencies.readConfigFromDisk ?? readConfigFromDisk;
 	const saveConfig = dependencies.writeConfigToDisk ?? writeConfigToDisk;
-	const writeBell = dependencies.writeBell ?? ((value: string) => process.stdout.write(value));
+	const writeTerminal = dependencies.writeTerminal ?? ((value: string) => process.stderr.write(value));
 	const appendDebugLog = dependencies.writeDebugLog ?? writeDebugLog;
+	const sendTerminal = dependencies.sendTerminalNotification ?? sendTerminalNotification;
 	const sendDesktop = dependencies.sendDesktopNotification ?? sendDesktopNotification;
+	const ottyIntegrationIsActive = dependencies.isOttyIntegrationActive ?? isOttyIntegrationActive;
+	const playOttySound = dependencies.playOttyNotificationSound ?? playOttyNotificationSound;
 	const makeWebhook = dependencies.createWebhookService ?? createWebhookService;
 	const makeWatcher = dependencies.createPermissionForwardingWatcher
 		?? ((options: PermissionForwardingWatcherOptions) => new PermissionForwardingWatcher(options));
+	const terminalFocus = (dependencies.createTerminalFocusTracker ?? (() => new TerminalFocusTracker()))();
 
 	let config = readConfig();
 	let activeContext: ExtensionContext | null = null;
@@ -116,6 +128,7 @@ export default function notifyExtension(
 	let warnedDesktopFailure = false;
 	const questionToolCalls = new Set<string>();
 	const pendingQuestionNotifications = new Map<string, NodeJS.Timeout>();
+	let lastCompletedToolWasQuestion = false;
 	const permissionIdentitiesByKey = new Map<string, Set<string>>();
 	const permissionIdentityToKey = new Map<string, string>();
 
@@ -164,24 +177,41 @@ export default function notifyExtension(
 			debug("notification_skipped", { type, shuttingDown, enabled: config.enabled });
 			return;
 		}
+		if (!options.bypassMaster && config.onlyWhenTerminalUnfocused && isTui(ctx) && terminalFocus.isFocused()) {
+			debug("notification_skipped", { type, reason: "terminal_focused" });
+			return;
+		}
 		const template = NOTIFICATIONS[type];
 		const message = options.message?.trim() || template.message;
+		const desktopHandledByOtty = !options.bypassMaster
+			&& ottyIntegrationIsActive()
+			&& (type === "idle" || type === "error");
+		const shouldNotifyTerminal = isTui(ctx) && config.terminal.enabled && !desktopHandledByOtty;
+		const shouldPlayOttySound = isTui(ctx) && desktopHandledByOtty;
 		debug("notification_dispatch", {
 			type,
-			desktop: config.desktop.enabled,
-			bell: config.bell.enabled && isTui(ctx),
+			terminal: shouldNotifyTerminal,
+			ottySound: shouldPlayOttySound,
+			desktop: config.desktop.enabled && !desktopHandledByOtty,
+			desktopHandledByOtty,
 			webhook: config.webhook.enabled,
 		});
 
-		if (config.bell.enabled && isTui(ctx)) {
+		if (shouldPlayOttySound) {
+			const played = playOttySound((error) => {
+				debug("otty_sound_failed", { type, error: error.message });
+			});
+			debug(played ? "otty_sound_started" : "otty_sound_skipped", { type });
+		}
+		if (shouldNotifyTerminal) {
 			try {
-				writeBell("\x07");
-				debug("bell_sent", { type });
+				sendTerminal({ title: template.title, message }, writeTerminal);
+				debug("terminal_sent", { type });
 			} catch (error) {
-				debug("bell_failed", { type, error: error instanceof Error ? error.message : String(error) });
+				debug("terminal_failed", { type, error: error instanceof Error ? error.message : String(error) });
 			}
 		}
-		if (config.desktop.enabled) {
+		if (config.desktop.enabled && !desktopHandledByOtty) {
 			try {
 				void sendDesktop({ type, message, sound: config.desktop.sound }, dependencies.desktopNotifier)
 					.then((result) => {
@@ -324,7 +354,7 @@ export default function notifyExtension(
 	};
 
 	pi.registerCommand("notify", {
-		description: "Configure desktop, terminal bell, and webhook notifications",
+		description: "Configure terminal, desktop, and webhook notifications",
 		handler: runCommand,
 	});
 
@@ -337,10 +367,12 @@ export default function notifyExtension(
 		finalOutcome = { type: "idle" };
 		questionToolCalls.clear();
 		clearPendingQuestionNotifications();
+		lastCompletedToolWasQuestion = false;
 		permissionIdentitiesByKey.clear();
 		permissionIdentityToKey.clear();
 		refreshServices();
 		syncWatcher();
+		if (isTui(ctx)) terminalFocus.start();
 	});
 
 	pi.on("session_shutdown", async (_event: SessionShutdownEvent, ctx) => {
@@ -348,8 +380,10 @@ export default function notifyExtension(
 		shuttingDown = true;
 		activeContext = null;
 		watcher?.stop();
+		terminalFocus.stop();
 		questionToolCalls.clear();
 		clearPendingQuestionNotifications();
+		lastCompletedToolWasQuestion = false;
 		permissionIdentitiesByKey.clear();
 		permissionIdentityToKey.clear();
 		try { await webhook?.flush(ctx.signal); } catch { /* Shutdown continues. */ }
@@ -359,6 +393,7 @@ export default function notifyExtension(
 		finalOutcome = { type: "idle" };
 		questionToolCalls.clear();
 		clearPendingQuestionNotifications();
+		lastCompletedToolWasQuestion = false;
 	});
 
 	pi.on("agent_end", (event: AgentEndEvent, ctx) => {
@@ -371,7 +406,13 @@ export default function notifyExtension(
 		activeContext = ctx;
 		if (finalOutcome.type === "aborted") return;
 		if (finalOutcome.type === "error") {
+			lastCompletedToolWasQuestion = false;
 			dispatchNotification("error", ctx);
+			return;
+		}
+		if (lastCompletedToolWasQuestion) {
+			debug("notification_skipped", { type: "idle", reason: "question_already_notified" });
+			lastCompletedToolWasQuestion = false;
 			return;
 		}
 		dispatchNotification("idle", ctx);
@@ -380,7 +421,11 @@ export default function notifyExtension(
 	pi.on("tool_execution_start", (event, ctx) => {
 		activeContext = ctx;
 		const toolName = event.toolName.toLowerCase();
-		if (!toolName.includes("question") || questionToolCalls.has(event.toolCallId)) return;
+		if (!toolName.includes("question")) {
+			lastCompletedToolWasQuestion = false;
+			return;
+		}
+		if (questionToolCalls.has(event.toolCallId)) return;
 		questionToolCalls.add(event.toolCallId);
 		const timeout = setTimeout(() => {
 			pendingQuestionNotifications.delete(event.toolCallId);
@@ -391,8 +436,13 @@ export default function notifyExtension(
 
 	pi.on("tool_result", (event, ctx) => {
 		activeContext = ctx;
-		if (event.isError || questionToolCalls.has(event.toolCallId)) return;
-		if (!event.toolName.toLowerCase().includes("question")) return;
+		const isQuestion = event.toolName.toLowerCase().includes("question");
+		if (event.isError) {
+			lastCompletedToolWasQuestion = false;
+			return;
+		}
+		lastCompletedToolWasQuestion = isQuestion;
+		if (!isQuestion || questionToolCalls.has(event.toolCallId)) return;
 		questionToolCalls.add(event.toolCallId);
 		dispatchNotification("question", ctx);
 	});

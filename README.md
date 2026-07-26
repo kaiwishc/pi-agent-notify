@@ -1,13 +1,15 @@
 # pi-agent-notify
 
-> Receive Pi notifications through the desktop, terminal BEL, or webhooks.
+> Forked from [MasuRii/pi-smart-voice-notify](https://github.com/MasuRii/pi-smart-voice-notify).
+
+> Receive Pi notifications through terminal-native notifications, the desktop, or webhooks.
 
 **English** | [简体中文](README.zh-CN.md)
 
 The extension notifies you when Pi needs your attention through:
 
-- **Desktop notifications**: the primary channel, enabled by default; supports macOS, Windows, and Linux through `node-notifier`.
-- **Terminal BEL**: disabled by default; when enabled, writes the standard `\x07` character to the TUI and lets the terminal decide whether to play an audible bell.
+- **Desktop notifications**: disabled by default; supports macOS, Windows, and Linux through `node-notifier`.
+- **Terminal notifications**: the primary channel, enabled by default; supports iTerm2 (OSC 9), Kitty (OSC 99), Ghostty/WezTerm/Otty (OSC 777), and tmux passthrough.
 - **Webhooks**: optional Discord and generic HTTP webhook delivery.
 
 Notifications cover these events:
@@ -36,9 +38,11 @@ For a project installation, use `.pi/extensions/pi-agent-notify` instead. Projec
 
 ## Default behavior
 
-Desktop notifications are enabled by default. Terminal BEL and webhooks are disabled until explicitly enabled.
+Terminal notifications are enabled by default; desktop notifications and webhooks are disabled. Focus filtering is disabled by default. Set `onlyWhenTerminalUnfocused` to `true` to send notifications only while the terminal window is unfocused.
 
-BEL is emitted only when `ctx.mode === "tui"`, so RPC, JSON, and print output remain clean. Desktop notifications and webhooks continue to work in those modes. If the terminal stays silent, check its audible bell setting.
+When Pi runs in Otty with Otty's Pi integration extension installed, Otty owns agent lifecycle notifications. This extension suppresses duplicate `idle`/`error` terminal and desktop notifications there; questions, permissions, and webhooks remain enabled.
+
+Terminal notifications are sent only in TUI mode. The extension sends only the terminal notification protocol and leaves sound behavior to the terminal. Otty is the exception: because it owns lifecycle notifications but does not provide an audible alert, the extension plays one macOS system alert sound independently of the terminal channel setting.
 
 ## Configuration
 
@@ -64,22 +68,23 @@ Default configuration:
 
 ```json
 {
-  "version": 2,
+  "version": 4,
   "enabled": true,
   "debug": false,
-  "desktop": {
-    "enabled": true,
-    "sound": true
+  "onlyWhenTerminalUnfocused": false,
+  "terminal": {
+    "enabled": true
   },
-  "bell": {
-    "enabled": false
+  "desktop": {
+    "enabled": false,
+    "sound": true
   },
   "webhook": {
     "enabled": false,
     "discordUrl": "",
     "genericUrl": "",
     "mentionOnPermission": false,
-    "username": "PI",
+    "username": "Pi",
     "allowLanWebhook": false
   }
 }
@@ -132,7 +137,8 @@ npm pack --dry-run
 index.ts
 src/
 ├── index.ts                          # Event coordination, deduplication, channels, commands
-├── config-store.ts                   # Version 2 global/project/env configuration
+├── config-store.ts                   # Version 4 global/project/env configuration
+├── terminal-notify.ts                # OSC 9/99/777 and tmux passthrough
 ├── desktop-notify.ts                 # node-notifier desktop delivery
 ├── webhook.ts                        # Discord/generic webhooks, queue, SSRF protection
 ├── permission-forwarding-watcher.ts  # Current-session forwarded permissions
@@ -149,14 +155,15 @@ A failure in one notification channel does not block another channel or interrup
 ### Desktop notifications do not appear
 
 1. Confirm that both `enabled` and `desktop.enabled` are `true`.
-2. Check whether the operating system permits notifications from the terminal or `node-notifier`.
-3. Linux desktop environments require an available notification service.
+2. With the default configuration, ensure the terminal window is unfocused when the event occurs. Terminals that do not report focus automatically fall back to sending notifications.
+3. Check whether the operating system permits notifications from the terminal or `node-notifier`.
+4. Linux desktop environments require an available notification service.
 
-### Terminal BEL is silent
+### Terminal notification or sound is missing
 
-1. BEL is emitted only in Pi TUI mode.
-2. Confirm that `bell.enabled` is `true`.
-3. Enable audible bell in the terminal settings. Some terminals display BEL as a visual alert instead.
+1. Terminal notifications are sent only in Pi TUI mode.
+2. Confirm that `terminal.enabled` is `true`.
+3. Allow notifications and sounds in the terminal and operating-system settings.
 
 ### Webhooks are not delivered
 

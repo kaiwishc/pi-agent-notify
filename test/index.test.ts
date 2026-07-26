@@ -48,25 +48,36 @@ class FakePi {
 	}
 }
 
-type ConfigOverrides = Omit<Partial<NotifyConfig>, "desktop" | "bell" | "webhook"> & {
+type ConfigOverrides = Omit<Partial<NotifyConfig>, "terminal" | "desktop" | "webhook"> & {
+	terminal?: Partial<NotifyConfig["terminal"]>;
 	desktop?: Partial<NotifyConfig["desktop"]>;
-	bell?: Partial<NotifyConfig["bell"]>;
 	webhook?: Partial<NotifyConfig["webhook"]>;
 };
 
 function config(overrides: ConfigOverrides = {}): NotifyConfig {
-	return {
+	const baseline: NotifyConfig = {
 		...structuredClone(DEFAULT_CONFIG),
+		terminal: { enabled: false },
+		desktop: { ...DEFAULT_CONFIG.desktop, enabled: true },
+	};
+	return {
+		...baseline,
 		...overrides,
-		desktop: { ...DEFAULT_CONFIG.desktop, ...overrides.desktop },
-		bell: { ...DEFAULT_CONFIG.bell, ...overrides.bell },
-		webhook: { ...DEFAULT_CONFIG.webhook, ...overrides.webhook },
+		terminal: { ...baseline.terminal, ...overrides.terminal },
+		desktop: { ...baseline.desktop, ...overrides.desktop },
+		webhook: { ...baseline.webhook, ...overrides.webhook },
 	};
 }
 
-function createHarness(initial = config()) {
+function createHarness(
+	initial = config(),
+	ottyIntegrationActive: boolean | (() => boolean) = false,
+	terminalFocused = false,
+	ottySoundError?: Error,
+) {
 	const pi = new FakePi();
-	const bell: string[] = [];
+	const terminal: string[] = [];
+	const ottySounds: string[] = [];
 	const desktop: NotificationType[] = [];
 	const webhook: NotificationType[] = [];
 	const ui: string[] = [];
@@ -98,14 +109,24 @@ function createHarness(initial = config()) {
 			currentConfig = structuredClone(next);
 			saved.push(structuredClone(next));
 		},
-		writeBell: (value) => bell.push(value),
+		writeTerminal: (value) => terminal.push(value),
+		sendTerminalNotification: (_request, write) => { write?.("terminal-notification"); },
 		writeDebugLog: (event, details = {}) => debugLogs.push({ event, details }),
+		isOttyIntegrationActive: () => typeof ottyIntegrationActive === "function"
+			? ottyIntegrationActive()
+			: ottyIntegrationActive,
+		playOttyNotificationSound: (onError) => {
+			ottySounds.push("played");
+			if (ottySoundError) onError(ottySoundError);
+			return true;
+		},
 		sendDesktopNotification: (async (request: { type: NotificationType }) => {
 			desktop.push(request.type);
 			if (desktopFails) throw new Error("desktop failed");
 			return { success: true, platform: "linux" };
 		}) as never,
 		createWebhookService: (() => fakeWebhook) as never,
+		createTerminalFocusTracker: () => ({ start: () => {}, stop: () => {}, isFocused: () => terminalFocused }),
 		createPermissionForwardingWatcher: (options) => {
 			watcherOptions = options;
 			return {
@@ -124,7 +145,7 @@ function createHarness(initial = config()) {
 		isProjectTrusted: () => projectTrusted,
 	};
 	return {
-		pi, ctx, bell, desktop, webhook, ui, debugLogs, saved, watcherConfigs, readProjectRoots,
+		pi, ctx, terminal, desktop, webhook, ottySounds, ui, debugLogs, saved, watcherConfigs, readProjectRoots,
 		get watcherOptions() { return watcherOptions; },
 		setDesktopFails(value: boolean) { desktopFails = value; },
 		setProjectTrusted(value: boolean) { projectTrusted = value; },
@@ -143,14 +164,131 @@ async function settle(harness: ReturnType<typeof createHarness>, outcome: "idle"
 	await harness.pi.emit("agent_settled", {}, harness.ctx);
 }
 
-test("completion sends desktop without a TUI bell by default", async () => {
+test("focused terminal suppresses notifications when the default focus switch is enabled", async () => {
 	const harness = createHarness();
+	let focused = true;
+	// Recreate with a focused tracker because the shared harness defaults to an unfocused terminal.
+	const pi = new FakePi();
+	const desktop: NotificationType[] = [];
+	notifyExtension(pi as unknown as ExtensionAPI, {
+		readConfigFromDisk: () => config({ onlyWhenTerminalUnfocused: true }),
+		isOttyIntegrationActive: () => false,
+		createTerminalFocusTracker: () => ({ start: () => {}, stop: () => {}, isFocused: () => focused }),
+		sendDesktopNotification: (async (request: { type: NotificationType }) => {
+			desktop.push(request.type);
+			return { success: true, platform: "linux" };
+		}) as never,
+		createPermissionForwardingWatcher: () => ({ startWatching: () => {}, stop: () => {} }),
+	});
+	await pi.emit("session_start", {}, harness.ctx);
+	await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, harness.ctx);
+	await pi.emit("agent_settled", {}, harness.ctx);
+	assert.deepEqual(desktop, []);
+	focused = false;
+	await pi.emit("agent_settled", {}, harness.ctx);
+	assert.deepEqual(desktop, ["idle"]);
+});
+
+test("focused terminal suppresses every configured notification channel", async () => {
+	const harness = createHarness(config({
+		onlyWhenTerminalUnfocused: true,
+		terminal: { enabled: true },
+		webhook: {
+			...DEFAULT_CONFIG.webhook,
+			enabled: true,
+			genericUrl: "https://example.com/hook",
+		},
+	}), false, true);
+	await start(harness);
+	await settle(harness);
+	harness.pi.events.emit("pi-permission-system:permission-request", {
+		requestId: "focused-permission",
+		state: "waiting",
+	});
+	assert.deepEqual(harness.terminal, []);
+	assert.deepEqual(harness.desktop, []);
+	assert.deepEqual(harness.webhook, []);
+});
+
+test("focus-only switch can be disabled", async () => {
+	const harness = createHarness(config({ onlyWhenTerminalUnfocused: false }));
 	await start(harness);
 	await settle(harness);
 	assert.deepEqual(harness.desktop, ["idle"]);
-	assert.deepEqual(harness.bell, []);
+});
+
+test("test command bypasses focused-terminal and Otty lifecycle suppression", async () => {
+	const pi = new FakePi();
+	const desktop: NotificationType[] = [];
+	const harness = createHarness();
+	notifyExtension(pi as unknown as ExtensionAPI, {
+		readConfigFromDisk: () => config(),
+		isOttyIntegrationActive: () => true,
+		createTerminalFocusTracker: () => ({ start: () => {}, stop: () => {}, isFocused: () => true }),
+		sendDesktopNotification: (async (request: { type: NotificationType }) => {
+			desktop.push(request.type);
+			return { success: true, platform: "linux" };
+		}) as never,
+		createPermissionForwardingWatcher: () => ({ startWatching: () => {}, stop: () => {} }),
+	});
+	await pi.emit("session_start", {}, harness.ctx);
+	await pi.command("test idle", harness.ctx);
+	assert.deepEqual(desktop, ["idle"]);
+});
+
+test("completion sends a terminal notification without desktop by default", async () => {
+	const harness = createHarness(structuredClone(DEFAULT_CONFIG));
+	await start(harness);
+	await settle(harness);
+	assert.deepEqual(harness.desktop, []);
+	assert.deepEqual(harness.terminal, ["terminal-notification"]);
 	assert.deepEqual(harness.webhook, []);
 	assert.deepEqual(harness.debugLogs, []);
+});
+
+test("Otty integration suppresses duplicate lifecycle notifications", async () => {
+	const harness = createHarness(config({
+		terminal: { enabled: true },
+		webhook: {
+			...DEFAULT_CONFIG.webhook,
+			enabled: true,
+			genericUrl: "https://example.com/hook",
+		},
+	}), true);
+	await start(harness);
+	await settle(harness);
+	await settle(harness, "error");
+	harness.pi.events.emit("pi-permission-system:permission-request", {
+		requestId: "otty-permission",
+		state: "waiting",
+	});
+	assert.deepEqual(harness.desktop, ["permission"]);
+	assert.deepEqual(harness.terminal, ["terminal-notification"]);
+	assert.deepEqual(harness.ottySounds, ["played", "played"]);
+	assert.deepEqual(harness.webhook, ["idle", "error", "permission"]);
+});
+
+test("Otty integration is re-evaluated and its sound does not depend on the terminal channel", async () => {
+	let active = false;
+	const harness = createHarness(config({ terminal: { enabled: false } }), () => active);
+	await start(harness);
+	await settle(harness);
+	assert.deepEqual(harness.desktop, ["idle"]);
+	assert.deepEqual(harness.ottySounds, []);
+
+	active = true;
+	await settle(harness);
+	assert.deepEqual(harness.desktop, ["idle"]);
+	assert.deepEqual(harness.ottySounds, ["played"]);
+});
+
+test("Otty sound failures are written to the debug log", async () => {
+	const harness = createHarness(config({ debug: true }), true, false, new Error("permission denied"));
+	await start(harness);
+	await settle(harness);
+	assert.equal(harness.debugLogs.some((entry) => (
+		entry.event === "otty_sound_failed" && entry.details.error === "permission denied"
+	)), true);
 });
 
 test("debug mode logs lifecycle and notification delivery", async () => {
@@ -163,7 +301,7 @@ test("debug mode logs lifecycle and notification delivery", async () => {
 	assert.equal(harness.debugLogs.some((entry) => entry.event === "desktop_sent"), true);
 });
 
-test("non-TUI modes do not write BEL but still send desktop and webhook", async () => {
+test("non-TUI modes do not send terminal notifications but still send desktop and webhook", async () => {
 	const harness = createHarness(config({ webhook: {
 		...DEFAULT_CONFIG.webhook,
 		enabled: true,
@@ -172,14 +310,14 @@ test("non-TUI modes do not write BEL but still send desktop and webhook", async 
 	harness.ctx.mode = "json";
 	await start(harness);
 	await settle(harness);
-	assert.deepEqual(harness.bell, []);
+	assert.deepEqual(harness.terminal, []);
 	assert.deepEqual(harness.desktop, ["idle"]);
 	assert.deepEqual(harness.webhook, ["idle"]);
 });
 
-test("desktop failure does not block BEL or webhook", async () => {
+test("desktop failure does not block terminal or webhook", async () => {
 	const harness = createHarness(config({
-		bell: { enabled: true },
+		terminal: { enabled: true },
 		webhook: {
 		...DEFAULT_CONFIG.webhook,
 		enabled: true,
@@ -190,7 +328,7 @@ test("desktop failure does not block BEL or webhook", async () => {
 	await start(harness);
 	await settle(harness);
 	await Promise.resolve();
-	assert.deepEqual(harness.bell, ["\x07"]);
+	assert.deepEqual(harness.terminal, ["terminal-notification"]);
 	assert.deepEqual(harness.webhook, ["idle"]);
 	assert.equal(harness.ui.filter((message) => message.includes("Desktop notification failed")).length, 1);
 	await settle(harness);
@@ -198,16 +336,16 @@ test("desktop failure does not block BEL or webhook", async () => {
 	assert.equal(harness.ui.filter((message) => message.includes("Desktop notification failed")).length, 1);
 });
 
-test("channel switches support desktop-only, bell-only, and webhook-only", async () => {
+test("channel switches support desktop-only, terminal-only, and webhook-only", async () => {
 	const cases = [
-		{ desktop: true, bell: false, webhook: false, expected: [["idle"], [], []] },
-		{ desktop: false, bell: true, webhook: false, expected: [[], ["\x07"], []] },
-		{ desktop: false, bell: false, webhook: true, expected: [[], [], ["idle"]] },
+		{ desktop: true, terminal: false, webhook: false, expected: [["idle"], [], []] },
+		{ desktop: false, terminal: true, webhook: false, expected: [[], ["terminal-notification"], []] },
+		{ desktop: false, terminal: false, webhook: true, expected: [[], [], ["idle"]] },
 	] as const;
 	for (const item of cases) {
 		const harness = createHarness(config({
 			desktop: { enabled: item.desktop },
-			bell: { enabled: item.bell },
+			terminal: { enabled: item.terminal },
 			webhook: {
 				...DEFAULT_CONFIG.webhook,
 				enabled: item.webhook,
@@ -216,7 +354,7 @@ test("channel switches support desktop-only, bell-only, and webhook-only", async
 		}));
 		await start(harness);
 		await settle(harness);
-		assert.deepEqual([harness.desktop, harness.bell, harness.webhook], item.expected);
+		assert.deepEqual([harness.desktop, harness.terminal, harness.webhook], item.expected);
 	}
 });
 
@@ -252,6 +390,21 @@ test("question tool notifies while it remains open and result fallback does not 
 		content: [{ type: "text", text: "Please answer" }],
 		isError: false,
 	}, harness.ctx);
+	assert.deepEqual(harness.desktop, ["question"]);
+});
+
+test("question completion does not emit a second idle notification", async () => {
+	const harness = createHarness();
+	await start(harness);
+	await harness.pi.emit("tool_execution_start", { toolCallId: "q-settled", toolName: "ask_user_question" }, harness.ctx);
+	await new Promise((resolve) => setTimeout(resolve, 120));
+	await harness.pi.emit("tool_result", {
+		toolCallId: "q-settled",
+		toolName: "ask_user_question",
+		content: [{ type: "text", text: "User answered" }],
+		isError: false,
+	}, harness.ctx);
+	await settle(harness);
 	assert.deepEqual(harness.desktop, ["question"]);
 });
 

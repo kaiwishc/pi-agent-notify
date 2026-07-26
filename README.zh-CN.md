@@ -1,13 +1,15 @@
 # pi-agent-notify
 
-> 通过桌面通知、终端 BEL 或 Webhook 接收 Pi 通知。
+> Forked from [MasuRii/pi-smart-voice-notify](https://github.com/MasuRii/pi-smart-voice-notify)。
+
+> 通过终端原生通知、桌面通知或 Webhook 接收 Pi 通知。
 
 [English](README.md) | **简体中文**
 
 扩展会在 Pi 需要用户注意时通过以下方式通知：
 
-- **桌面通知**：核心通道，默认开启；通过 `node-notifier` 支持 macOS、Windows、Linux。
-- **终端 BEL**：默认关闭；开启后向 TUI 输出标准 `\x07`，由终端决定是否播放 audible bell。
+- **桌面通知**：默认关闭；通过 `node-notifier` 支持 macOS、Windows、Linux。
+- **终端通知**：核心通道，默认开启；自动支持 iTerm2（OSC 9）、Kitty（OSC 99）、Ghostty/WezTerm/Otty（OSC 777）及 tmux passthrough。
 - **Webhook**：可选；支持 Discord webhook 与 generic HTTP webhook。
 
 通知覆盖以下场景：
@@ -36,9 +38,11 @@ npm install --omit=dev
 
 ## 默认行为
 
-桌面通知默认开启。终端 BEL 和 Webhook 默认关闭，需要显式开启后才发送。
+终端通知默认开启，桌面通知和 Webhook 默认关闭。焦点过滤默认关闭。将 `onlyWhenTerminalUnfocused` 设为 `true` 后，仅在终端窗口失去焦点时发送通知。
 
-BEL 仅在 `ctx.mode === "tui"` 时输出，避免污染 RPC、JSON 和 print 输出；这些模式仍可发送桌面通知和 webhook。终端未响铃时，请检查终端自身的 audible bell 设置。
+在 Otty 中运行且已安装 Otty 的 Pi 集成扩展时，Otty 已处理 Agent 生命周期通知；本扩展会抑制重复的 `idle`/`error` 终端和桌面通知。问题、审批及 webhook 不受影响。
+
+终端通知仅在 TUI 模式发送。扩展只发送终端通知协议，是否播放声音完全由终端决定。Otty 是唯一例外：它接管生命周期通知但不提供声音，因此扩展会额外播放一次 macOS 系统提示音，且该补偿音效不受 terminal channel 开关影响。
 
 ## 配置
 
@@ -64,22 +68,23 @@ $PI_CODING_AGENT_DIR/extensions/pi-agent-notify/config.json
 
 ```json
 {
-  "version": 2,
+  "version": 4,
   "enabled": true,
   "debug": false,
-  "desktop": {
-    "enabled": true,
-    "sound": true
+  "onlyWhenTerminalUnfocused": false,
+  "terminal": {
+    "enabled": true
   },
-  "bell": {
-    "enabled": false
+  "desktop": {
+    "enabled": false,
+    "sound": true
   },
   "webhook": {
     "enabled": false,
     "discordUrl": "",
     "genericUrl": "",
     "mentionOnPermission": false,
-    "username": "PI",
+    "username": "Pi",
     "allowLanWebhook": false
   }
 }
@@ -132,7 +137,8 @@ npm pack --dry-run
 index.ts
 src/
 ├── index.ts                          # 事件协调、去重、三通道分发、命令
-├── config-store.ts                   # version 2 的 global/project/env 配置
+├── config-store.ts                   # version 4 的 global/project/env 配置
+├── terminal-notify.ts                # OSC 9/99/777 与 tmux passthrough
 ├── desktop-notify.ts                 # node-notifier 桌面通知
 ├── webhook.ts                        # Discord/generic webhook、队列与 SSRF 防护
 ├── permission-forwarding-watcher.ts  # 当前 session 的转发权限请求
@@ -149,14 +155,15 @@ src/
 ### 没有桌面通知
 
 1. 确认 `enabled` 和 `desktop.enabled` 都是 `true`。
-2. 检查操作系统是否允许终端或 `node-notifier` 发送通知。
-3. Linux 桌面环境需要可用的通知服务。
+2. 默认配置下，确保发送通知时终端窗口不在前台；不支持 focus reporting 的终端会自动回退为继续发送通知。
+3. 检查操作系统是否允许终端或 `node-notifier` 发送通知。
+4. Linux 桌面环境需要可用的通知服务。
 
-### 没有 BEL 声音
+### 没有终端通知或声音
 
-1. BEL 只在 Pi TUI 模式输出。
-2. 确认 `bell.enabled` 为 `true`。
-3. 在终端设置中开启 audible bell；部分终端会把 BEL 显示为视觉提示。
+1. 终端通知只在 Pi TUI 模式发送。
+2. 确认 `terminal.enabled` 为 `true`。
+3. 在终端与系统设置中允许通知和声音。
 
 ### Webhook 没有发送
 

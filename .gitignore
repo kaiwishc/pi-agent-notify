@@ -6,3 +6,4 @@ coverage/
 config.json
 *.tmp
 debug/
+.pi-subagents/
