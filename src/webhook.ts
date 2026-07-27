@@ -142,7 +142,15 @@ async function validateDestination(
 	if (!isWebhookUrlAllowed(url, allowLan)) return { allowed: false };
 	const parsed = new URL(url);
 	const hostname = normalizeHostname(parsed.hostname);
-	if (isIP(hostname)) return { allowed: true };
+	if (isIP(hostname)) {
+		return {
+			allowed: true,
+			dispatcher: createPinnedDispatcher(hostname, [{
+				address: hostname,
+				family: isIP(hostname) as 4 | 6,
+			}]),
+		};
+	}
 	try {
 		const addresses = await dnsLookup(hostname);
 		if (addresses.length === 0 || (!allowLan && addresses.some((entry) => isPrivateAddress(entry.address)))) {

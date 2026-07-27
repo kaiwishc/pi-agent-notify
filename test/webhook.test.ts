@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import test from "node:test";
+import {
+	ProxyAgent,
+	fetch as undiciFetch,
+	getGlobalDispatcher,
+	setGlobalDispatcher,
+} from "undici";
 
 import { createWebhookService, isWebhookUrlAllowed } from "../src/webhook.ts";
 
@@ -21,6 +28,46 @@ test("URL-less or blocked webhook does not enable", () => {
 		enabled: true,
 		genericWebhookUrl: "http://127.0.0.1/hook",
 	}).isEnabled(), false);
+});
+
+test("IP webhook bypasses a global proxy with its pinned dispatcher", async () => {
+	let received = "";
+	const server = createServer((request, response) => {
+		const chunks: Buffer[] = [];
+		request.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+		request.on("end", () => {
+			received = Buffer.concat(chunks).toString("utf8");
+			response.writeHead(204);
+			response.end();
+		});
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", () => resolve());
+	});
+	const address = server.address();
+	assert.ok(address && typeof address === "object");
+	const previousDispatcher = getGlobalDispatcher();
+	const proxy = new ProxyAgent("http://127.0.0.1:1");
+	setGlobalDispatcher(proxy);
+	try {
+		const service = createWebhookService({
+			enabled: true,
+			genericWebhookUrl: `http://127.0.0.1:${address.port}/hook`,
+			allowLanWebhook: true,
+			minIntervalMs: 0,
+			maxRetries: 0,
+			requestTimeoutMs: 1_000,
+			fetch: undiciFetch,
+		});
+		service.dispatch({ type: "idle", title: "Done", message: "Finished" });
+		await service.flush();
+		assert.match(received, /"event":"idle"/);
+	} finally {
+		setGlobalDispatcher(previousDispatcher);
+		await proxy.close();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
 });
 
 test("generic webhook pins DNS and sends JSON", async () => {

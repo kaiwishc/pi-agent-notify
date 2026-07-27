@@ -1,6 +1,6 @@
 {
   "name": "pi-agent-notify",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Cross-platform terminal-native, desktop, and webhook notifications for Pi coding agent.",
   "type": "module",
   "main": "./index.ts",
