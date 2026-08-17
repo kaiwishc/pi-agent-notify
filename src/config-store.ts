@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { resolvePiAgentDir } from "./agent-dir.ts";
+import { resolveConfigDirName, resolvePiAgentDir } from "./agent-dir.ts";
 import type { NotifyConfig } from "./types.ts";
 
 export const EXTENSION_ID = "pi-agent-notify";
@@ -9,7 +9,7 @@ export const CONFIG_DIR = join(resolvePiAgentDir(), "extensions", EXTENSION_ID);
 export const CONFIG_PATH = join(CONFIG_DIR, "config.json");
 
 export function resolveProjectConfigPath(projectRoot: string): string {
-	return join(projectRoot, ".pi", "extensions", EXTENSION_ID, "config.json");
+	return join(projectRoot, resolveConfigDirName(), "extensions", EXTENSION_ID, "config.json");
 }
 
 export const DEFAULT_CONFIG: NotifyConfig = {

@@ -49,6 +49,11 @@ const NOTIFICATIONS: Record<NotificationType, { title: string; message: string }
 type AgentOutcome = { type: "idle" } | { type: "error" } | { type: "aborted" };
 type TerminalWriter = (value: string) => void;
 type ForwardingWatcher = Pick<PermissionForwardingWatcher, "startWatching" | "stop">;
+type UntypedExtensionHandler = (event: unknown, ctx: ExtensionContext) => void;
+
+function onExtensionEvent(pi: ExtensionAPI, event: string, handler: UntypedExtensionHandler): void {
+	(pi.on as unknown as (event: string, handler: UntypedExtensionHandler) => void)(event, handler);
+}
 
 export interface NotifyDependencies {
 	readConfigFromDisk?: typeof readConfigFromDisk;
@@ -88,6 +93,9 @@ function readAgentOutcome(event: AgentEndEvent): AgentOutcome {
 	}
 	return { type: "idle" };
 }
+function isOmpAgentEndEvent(event: AgentEndEvent): boolean {
+	return Object.hasOwn(toRecord(event), "willContinue");
+}
 
 function getSessionId(ctx: ExtensionContext): string | null {
 	try {
@@ -100,6 +108,11 @@ function getSessionId(ctx: ExtensionContext): string | null {
 
 function isTui(ctx: ExtensionContext): boolean {
 	return ctx.mode === "tui";
+}
+
+function getTrustedProjectRoot(ctx: ExtensionContext): string | undefined {
+	const isProjectTrusted = (ctx as ExtensionContext & { isProjectTrusted?: () => boolean }).isProjectTrusted;
+	return typeof isProjectTrusted !== "function" || isProjectTrusted() ? ctx.cwd : undefined;
 }
 
 export default function notifyExtension(
@@ -127,6 +140,7 @@ export default function notifyExtension(
 	let shuttingDown = false;
 	let warnedDesktopFailure = false;
 	const questionToolCalls = new Set<string>();
+	const ompQuestionToolCalls = new Set<string>();
 	const pendingQuestionNotifications = new Map<string, NodeJS.Timeout>();
 	let lastCompletedToolWasQuestion = false;
 	const permissionIdentitiesByKey = new Map<string, Set<string>>();
@@ -171,7 +185,7 @@ export default function notifyExtension(
 	const dispatchNotification = (
 		type: NotificationType,
 		ctx: ExtensionContext,
-		options: { message?: string; bypassMaster?: boolean } = {},
+		options: { message?: string; bypassMaster?: boolean; skipTerminal?: boolean } = {},
 	): void => {
 		if (shuttingDown || (!options.bypassMaster && !config.enabled)) {
 			debug("notification_skipped", { type, shuttingDown, enabled: config.enabled });
@@ -186,7 +200,7 @@ export default function notifyExtension(
 		const desktopHandledByOtty = !options.bypassMaster
 			&& ottyIntegrationIsActive()
 			&& (type === "idle" || type === "error");
-		const shouldNotifyTerminal = isTui(ctx) && config.terminal.enabled && !desktopHandledByOtty;
+		const shouldNotifyTerminal = isTui(ctx) && config.terminal.enabled && !desktopHandledByOtty && !options.skipTerminal;
 		const shouldPlayOttySound = isTui(ctx) && desktopHandledByOtty;
 		debug("notification_dispatch", {
 			type,
@@ -283,6 +297,34 @@ export default function notifyExtension(
 	const permissionAdapter = { onRequest: onPermissionRequest, onResolve: onPermissionResolve };
 	registerGotgenesPermissionEvents(pi, permissionAdapter);
 	registerGuardrailsPermissionEvents(pi, permissionAdapter);
+	onExtensionEvent(pi, "tool_call", (payload, ctx) => {
+		const event = toRecord(payload);
+		const toolName = normalizedString(event.toolName)?.toLowerCase();
+		const toolCallId = normalizedString(event.toolCallId);
+		if (toolName !== "ask" || !toolCallId) return;
+		ompQuestionToolCalls.add(toolCallId);
+		if (questionToolCalls.has(toolCallId)) return;
+		activeContext = ctx;
+		questionToolCalls.add(toolCallId);
+		dispatchNotification("question", ctx, { skipTerminal: true });
+	});
+
+	onExtensionEvent(pi, "tool_approval_requested", (payload, ctx) => {
+		const event = toRecord(payload);
+		const toolCallId = normalizedString(event.toolCallId);
+		const toolName = normalizedString(event.toolName);
+		if (!toolCallId || !toolName) return;
+		activeContext = ctx;
+		onPermissionRequest({ source: "omp", requestId: toolCallId, toolCallId });
+	});
+
+	onExtensionEvent(pi, "tool_approval_resolved", (payload, ctx) => {
+		const event = toRecord(payload);
+		const toolCallId = normalizedString(event.toolCallId);
+		if (!toolCallId) return;
+		activeContext = ctx;
+		onPermissionResolve({ source: "omp", requestId: toolCallId, toolCallId });
+	});
 
 	pi.events.on(PERMISSION_SYSTEM_EVENT_CHANNEL, (payload: unknown) => {
 		const event = toRecord(payload);
@@ -326,8 +368,9 @@ export default function notifyExtension(
 			return;
 		}
 		if (command === "reload") {
-			config = readConfig(ctx.isProjectTrusted() ? ctx.cwd : undefined);
-			debug("config_reloaded", { projectConfig: ctx.isProjectTrusted() });
+			const projectRoot = getTrustedProjectRoot(ctx);
+			config = readConfig(projectRoot);
+			debug("config_reloaded", { projectConfig: projectRoot !== undefined });
 			refreshServices();
 			syncWatcher();
 			notifyUser(ctx, `Reloaded notification config from ${CONFIG_PATH}.`);
@@ -358,30 +401,14 @@ export default function notifyExtension(
 		handler: runCommand,
 	});
 
-	pi.on("session_start", (_event, ctx) => {
-		shuttingDown = false;
-		warnedDesktopFailure = false;
-		activeContext = ctx;
-		config = readConfig(ctx.isProjectTrusted() ? ctx.cwd : undefined);
-		debug("session_start", { mode: ctx.mode, project: basename(ctx.cwd) || "project" });
-		finalOutcome = { type: "idle" };
-		questionToolCalls.clear();
-		clearPendingQuestionNotifications();
-		lastCompletedToolWasQuestion = false;
-		permissionIdentitiesByKey.clear();
-		permissionIdentityToKey.clear();
-		refreshServices();
-		syncWatcher();
-		if (isTui(ctx)) terminalFocus.start();
-	});
-
-	pi.on("session_shutdown", async (_event: SessionShutdownEvent, ctx) => {
+	pi.on("session_shutdown", async (_event, ctx) => {
 		debug("session_shutdown");
 		shuttingDown = true;
 		activeContext = null;
 		watcher?.stop();
 		terminalFocus.stop();
 		questionToolCalls.clear();
+		ompQuestionToolCalls.clear();
 		clearPendingQuestionNotifications();
 		lastCompletedToolWasQuestion = false;
 		permissionIdentitiesByKey.clear();
@@ -392,18 +419,31 @@ export default function notifyExtension(
 	pi.on("agent_start", () => {
 		finalOutcome = { type: "idle" };
 		questionToolCalls.clear();
+		ompQuestionToolCalls.clear();
 		clearPendingQuestionNotifications();
 		lastCompletedToolWasQuestion = false;
 	});
 
-	pi.on("agent_end", (event: AgentEndEvent, ctx) => {
+	pi.on("session_start", (_event, ctx) => {
+		shuttingDown = false;
+		warnedDesktopFailure = false;
 		activeContext = ctx;
-		finalOutcome = readAgentOutcome(event);
-		debug("agent_end", { outcome: finalOutcome.type });
+		const projectRoot = getTrustedProjectRoot(ctx);
+		config = readConfig(projectRoot);
+		debug("session_start", { mode: ctx.mode, project: basename(ctx.cwd) || "project" });
+		finalOutcome = { type: "idle" };
+		questionToolCalls.clear();
+		ompQuestionToolCalls.clear();
+		clearPendingQuestionNotifications();
+		lastCompletedToolWasQuestion = false;
+		permissionIdentitiesByKey.clear();
+		permissionIdentityToKey.clear();
+		refreshServices();
+		syncWatcher();
+		if (isTui(ctx)) terminalFocus.start();
 	});
 
-	pi.on("agent_settled", (_event, ctx) => {
-		activeContext = ctx;
+	const settleAgent = (ctx: ExtensionContext): void => {
 		if (finalOutcome.type === "aborted") return;
 		if (finalOutcome.type === "error") {
 			lastCompletedToolWasQuestion = false;
@@ -416,12 +456,26 @@ export default function notifyExtension(
 			return;
 		}
 		dispatchNotification("idle", ctx);
+	};
+
+	pi.on("agent_end", (event: AgentEndEvent, ctx) => {
+		activeContext = ctx;
+		finalOutcome = readAgentOutcome(event);
+		debug("agent_end", { outcome: finalOutcome.type });
+		if (!isOmpAgentEndEvent(event)) return;
+		if (toRecord(event).willContinue === true) return;
+		settleAgent(ctx);
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		activeContext = ctx;
+		settleAgent(ctx);
 	});
 
 	pi.on("tool_execution_start", (event, ctx) => {
 		activeContext = ctx;
 		const toolName = event.toolName.toLowerCase();
-		if (!toolName.includes("question")) {
+		if (toolName !== "ask" && !toolName.includes("question")) {
 			lastCompletedToolWasQuestion = false;
 			return;
 		}
@@ -429,22 +483,20 @@ export default function notifyExtension(
 		questionToolCalls.add(event.toolCallId);
 		const timeout = setTimeout(() => {
 			pendingQuestionNotifications.delete(event.toolCallId);
-			dispatchNotification("question", ctx);
+			dispatchNotification("question", ctx, { skipTerminal: ompQuestionToolCalls.has(event.toolCallId) });
 		}, QUESTION_NOTIFICATION_DELAY_MS);
 		pendingQuestionNotifications.set(event.toolCallId, timeout);
 	});
-
 	pi.on("tool_result", (event, ctx) => {
 		activeContext = ctx;
-		const isQuestion = event.toolName.toLowerCase().includes("question");
+		const isQuestion = event.toolName.toLowerCase() === "ask" || event.toolName.toLowerCase().includes("question");
 		if (event.isError) {
 			lastCompletedToolWasQuestion = false;
 			return;
 		}
 		lastCompletedToolWasQuestion = isQuestion;
 		if (!isQuestion || questionToolCalls.has(event.toolCallId)) return;
-		questionToolCalls.add(event.toolCallId);
-		dispatchNotification("question", ctx);
+		dispatchNotification("question", ctx, { skipTerminal: event.toolName.toLowerCase() === "ask" });
 	});
 
 	pi.on("tool_execution_end", (event) => {

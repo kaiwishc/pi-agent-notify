@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { resolveConfigDirName, resolvePiAgentDir } from "../src/agent-dir.ts";
 
 const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-notify-config-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -79,6 +80,22 @@ test("invalid or URL-less webhook is disabled", () => {
 	assert.equal(normalizeConfig({ webhook: { enabled: true, genericUrl: "file:///tmp/x" } }).webhook.enabled, false);
 	assert.equal(normalizeConfig({ webhook: { enabled: true, genericUrl: "https://example.com/hook" } }).webhook.enabled, true);
 });
+
+test("Pi and OMP config paths follow their runtime markers", () => {
+	const project = "/repo/project";
+	assert.equal(resolveConfigDirName({}, ["node", "/usr/local/bin/pi"]), ".pi");
+	assert.equal(resolvePiAgentDir({}, "/home/test", ["node", "/usr/local/bin/pi"]), "/home/test/.pi/agent");
+	assert.equal(resolveConfigDirName({}, ["bun", "/path/@oh-my-pi/pi-coding-agent/dist/cli.js"]), ".omp");
+	assert.equal(resolvePiAgentDir({}, "/home/test", ["bun", "/path/@oh-my-pi/pi-coding-agent/dist/cli.js"]), "/home/test/.omp/agent");
+	assert.equal(resolveProjectConfigPath(project), "/repo/project/.pi/extensions/pi-agent-notify/config.json");
+	process.env.PI_CONFIG_DIR = ".omp";
+	try {
+		assert.equal(resolveProjectConfigPath(project), "/repo/project/.omp/extensions/pi-agent-notify/config.json");
+	} finally {
+		delete process.env.PI_CONFIG_DIR;
+	}
+});
+
 
 test("missing global config is created and project config overrides channels", () => {
 	const project = mkdtempSync(join(tmpdir(), "pi-agent-notify-project-"));

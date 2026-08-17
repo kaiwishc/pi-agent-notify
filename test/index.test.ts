@@ -372,6 +372,27 @@ test("normal assistant text is classified as completion, not error", async () =>
 	assert.deepEqual(harness.desktop, ["idle"]);
 });
 
+test("OMP agent_end settles terminal completion without agent_settled", async () => {
+	const harness = createHarness();
+	await start(harness);
+	await harness.pi.emit("agent_end", {
+		messages: [{ role: "assistant", stopReason: "stop" }],
+		willContinue: undefined,
+	}, harness.ctx);
+	assert.deepEqual(harness.desktop, ["idle"]);
+});
+
+test("OMP continuation agent_end does not notify before the final settle", async () => {
+	const harness = createHarness();
+	await start(harness);
+	await harness.pi.emit("agent_end", {
+		messages: [{ role: "assistant", stopReason: "stop" }],
+		willContinue: true,
+	}, harness.ctx);
+	assert.deepEqual(harness.desktop, []);
+});
+
+
 test("error at agent_settled does not also send completion", async () => {
 	const harness = createHarness();
 	await start(harness);
@@ -392,6 +413,15 @@ test("question tool notifies while it remains open and result fallback does not 
 	}, harness.ctx);
 	assert.deepEqual(harness.desktop, ["question"]);
 });
+
+test("OMP ask tool notifies while it remains open", async () => {
+	const harness = createHarness(config({ terminal: { enabled: true } }));
+	await start(harness);
+	await harness.pi.emit("tool_call", { toolCallId: "ask-1", toolName: "ask" }, harness.ctx);
+	assert.deepEqual(harness.desktop, ["question"]);
+	assert.deepEqual(harness.terminal, []);
+});
+
 
 test("question completion does not emit a second idle notification", async () => {
 	const harness = createHarness();
@@ -450,6 +480,21 @@ test("permission requests dedupe until resolution and can notify again", async (
 	assert.deepEqual(harness.desktop, ["permission"]);
 	harness.pi.events.emit("pi-permission-system:permission-request", { ...waiting, state: "approved" });
 	harness.pi.events.emit("pi-permission-system:permission-request", waiting);
+	assert.deepEqual(harness.desktop, ["permission", "permission"]);
+});
+
+test("OMP approval events notify once and notify again after resolution", async () => {
+	const harness = createHarness();
+	await start(harness);
+	const request = { sessionId: "session-1", toolCallId: "omp-tool-1", toolName: "write", approvalMode: "write" };
+	await harness.pi.emit("tool_approval_requested", request, harness.ctx);
+	await harness.pi.emit("tool_approval_requested", request, harness.ctx);
+	assert.deepEqual(harness.desktop, ["permission"]);
+	await harness.pi.emit("tool_approval_resolved", {
+		...request,
+		approved: true,
+	}, harness.ctx);
+	await harness.pi.emit("tool_approval_requested", request, harness.ctx);
 	assert.deepEqual(harness.desktop, ["permission", "permission"]);
 });
 
