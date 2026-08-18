@@ -3,6 +3,7 @@ import { isIP } from "node:net";
 import { Agent, type Dispatcher } from "undici";
 
 import type { NotificationType } from "./types.ts";
+import { writeDebugLog } from "./debug-log.ts";
 
 export type WebhookFetch = typeof fetch;
 export type WebhookDnsLookup = (hostname: string) => Promise<Array<{ address: string; family: 4 | 6 }>>;
@@ -17,6 +18,7 @@ export interface WebhookEvent {
 
 export interface WebhookConfig {
 	enabled: boolean;
+	debug?: boolean;
 	discordWebhookUrl?: string;
 	genericWebhookUrl?: string;
 	discordUsername?: string;
@@ -311,13 +313,21 @@ export class WebhookService {
 		}
 	}
 
+	private logSend(event: string, details: Record<string, unknown>): void {
+		if (this.config.debug !== true) return;
+		writeDebugLog(event, details);
+	}
+
 	private async sendOnce(item: QueueItem, signal?: AbortSignal): Promise<Response> {
 		const destination = await validateDestination(
 			item.target.url,
 			this.config.allowLanWebhook === true,
 			this.config.dnsLookup ?? defaultDnsLookup,
 		);
-		if (!destination.allowed) return new Response(null, { status: 400 });
+		if (!destination.allowed) {
+			this.logSend("webhook_send_skipped", { url: item.target.url, reason: "not_allowed" });
+			return new Response(null, { status: 400 });
+		}
 
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), this.config.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -334,13 +344,29 @@ export class WebhookService {
 				signal: controller.signal,
 			};
 			if (destination.dispatcher) init.dispatcher = destination.dispatcher;
-			return await (this.config.fetch ?? fetch)(item.target.url, init);
+			this.logSend("webhook_send_start", { url: item.target.url, provider: item.target.provider });
+			const response = await (this.config.fetch ?? fetch)(item.target.url, init);
+			this.logSend("webhook_send_status", {
+				url: item.target.url,
+				provider: item.target.provider,
+				status: response.status,
+				statusText: response.statusText,
+			});
+			return response;
 		} catch (error) {
+			this.logSend("webhook_send_error", {
+				url: item.target.url,
+				provider: item.target.provider,
+				error: errorMessage(error),
+			});
 			return new Response(errorMessage(error), { status: 599 });
 		} finally {
 			clearTimeout(timeout);
 			signal?.removeEventListener("abort", abort);
-			await destination.dispatcher?.close().catch(() => undefined);
+			const dispatcher = destination.dispatcher;
+			if (typeof dispatcher?.close === "function") {
+				await Promise.resolve(dispatcher.close()).catch(() => undefined);
+			}
 		}
 	}
 }
