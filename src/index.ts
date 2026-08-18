@@ -152,6 +152,7 @@ export default function notifyExtension(
 
 	const webhookConfig = () => ({
 		enabled: config.webhook.enabled,
+		debug: config.debug,
 		discordWebhookUrl: config.webhook.discordUrl,
 		genericWebhookUrl: config.webhook.genericUrl,
 		discordUsername: config.webhook.username,
